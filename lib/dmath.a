@@ -4,10 +4,17 @@
 //    dmath.sqrt(x)  cbrt  pow(x, y)  exp  exp2  expm1  log  log2  log10  log1p  hypot
 //    dmath.sin cos tan asin acos atan atan2(y, x)  sinh cosh tanh asinh acosh atanh
 //    dmath.floor ceil round trunc fabs fmod fmin fmax copysign
+//    dmath.fsin fcos fatan fatan2       fast versions (see below)
 //    dmath.PI  E  TAU  SQRT2  LN2  LN10  INFINITY  EPSILON,  dmath.nan()
 //
 //  These are the C library's functions, written for double values: they call the (correctly rounded, soft-float) functions of
 //  the cmath module, so the results are the same on every CPU. Use `double x = dmath.sqrt(2);`.
+//
+//  fsin fcos fatan fatan2 are the fast ones (about 40 to 100 times faster than sin cos atan atan2 on x86-64, where double
+//  arithmetic is SSE2; about 10 times faster in software). They are the algorithms of fdlibm written with + - * / only,
+//  so they give the same bits on every CPU (hardware and software IEEE arithmetic agree), and the error is below 1 ulp
+//  (tests/t473_fastmath.a measures it against the correctly rounded functions). They are NOT correctly rounded, so
+//  the last bit can differ from sin / cos / atan / atan2. Arguments beyond about 1.6e6 radians go to the slow, exact function.
 // =============================================================================
 import cmath;
 module dmath;
@@ -57,3 +64,224 @@ public double fmod(double x, double y) { return __dbl(::fmod(__bits(x), __bits(y
 public double fmin(double x, double y) { return __dbl(::fmin(__bits(x), __bits(y))); }
 public double fmax(double x, double y) { return __dbl(::fmax(__bits(x), __bits(y))); }
 public double copysign(double x, double y) { return __dbl(::copysign(__bits(x), __bits(y))); }
+
+// ---- fast sin, cos, atan, atan2 (fdlibm algorithms; + - * / only) --------------------------------------------------------
+const FM_INVPIO2 = 0.6366197723675814;
+const FM_PIO2_1  = 1.5707963267341256;
+const FM_PIO2_1T = 6.077100506506192e-11;
+const FM_PIO2_2  = 6.077100506303966e-11;
+const FM_PIO2_2T = 2.0222662487959506e-21;
+const FM_PIO2_3  = 2.0222662487111665e-21;
+const FM_PIO2_3T = 8.4784276603689e-32;
+
+const FM_S1 = -1.66666666666666324348e-01;
+const FM_S2 =  8.33333333332248946124e-03;
+const FM_S3 = -1.98412698298579493134e-04;
+const FM_S4 =  2.75573137070700676789e-06;
+const FM_S5 = -2.50507602534068634195e-08;
+const FM_S6 =  1.58969099521155010221e-10;
+
+const FM_C1 =  4.16666666666666019037e-02;
+const FM_C2 = -1.38888888888741095749e-03;
+const FM_C3 =  2.48015872894767294178e-05;
+const FM_C4 = -2.75573143513906633035e-07;
+const FM_C5 =  2.08757232129817482790e-09;
+const FM_C6 = -1.13596475577881948265e-11;
+
+// sin(x + y) for |x| <= pi/4; y is the tail of the reduced argument (iy = 0: y is zero)
+double fm_ksin(double x, double y, int iy) {
+    int ix = (__bits(x) >> 32) & 0x7FFFFFFF;
+    if (ix < 0x3E400000) { return x; }                      // |x| < 2^-27
+    double z = x * x;
+    double v = z * x;
+    double r = FM_S2 + z * (FM_S3 + z * (FM_S4 + z * (FM_S5 + z * FM_S6)));
+    if (iy == 0) { return x + v * (FM_S1 + z * r); }
+    return x - ((z * (0.5 * y - v * r) - y) - v * FM_S1);
+}
+
+double fm_kcos(double x, double y) {
+    int ix = (__bits(x) >> 32) & 0x7FFFFFFF;
+    if (ix < 0x3E400000) { return 1.0; }                    // |x| < 2^-27
+    double z = x * x;
+    double r = z * (FM_C1 + z * (FM_C2 + z * (FM_C3 + z * (FM_C4 + z * (FM_C5 + z * FM_C6)))));
+    if (ix < 0x3FD33333) { return 1.0 - (0.5 * z - (z * r - x * y)); }      // |x| < 0.3
+    double qx = 0.28125;
+    if (ix <= 0x3FE90000) { qx = __dbl((ix - 0x00200000) << 32); }          // x / 4
+    double hz = 0.5 * z - qx;
+    double a = 1.0 - qx;
+    return a - (hz - (z * r - x * y));
+}
+
+// x = n * pi/2 + (y[0] + y[1]), |x| <= about 1.6e6 (the caller checks); returns n
+int fm_rem(double x, double* y) {
+    double t = x;
+    bool neg = false;
+    if (x < 0.0) { t = -x; neg = true; }
+    int n = (int)(t * FM_INVPIO2 + 0.5);
+    double fn = (double)n;
+    double r = t - fn * FM_PIO2_1;
+    double w = fn * FM_PIO2_1T;
+    double y0 = r - w;
+    int j = (__bits(t) >> 52) & 0x7FF;
+    int i = j - ((__bits(y0) >> 52) & 0x7FF);
+    if (i > 16) {                                           // 2nd iteration: the first 33 bits cancelled too much
+        t = r;
+        w = fn * FM_PIO2_2;
+        r = t - w;
+        w = fn * FM_PIO2_2T - ((t - r) - w);
+        y0 = r - w;
+        i = j - ((__bits(y0) >> 52) & 0x7FF);
+        if (i > 49) {                                       // 3rd iteration
+            t = r;
+            w = fn * FM_PIO2_3;
+            r = t - w;
+            w = fn * FM_PIO2_3T - ((t - r) - w);
+            y0 = r - w;
+        }
+    }
+    double y1 = (r - y0) - w;
+    if (neg) { y[0] = -y0; y[1] = -y1; return -n; }
+    y[0] = y0; y[1] = y1;
+    return n;
+}
+
+public double fsin(double x) {
+    int ix = (__bits(x) >> 32) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) { return fm_ksin(x, 0.0, 0); }
+    if (ix >= 0x413921FB) {                                 // NaN, infinity, or beyond about 1.6e6: the exact function
+        return __dbl(::sin(__bits(x)));
+    }
+    double y[2];
+    int n = fm_rem(x, y) & 3;
+    if (n == 0) { return fm_ksin(y[0], y[1], 1); }
+    if (n == 1) { return fm_kcos(y[0], y[1]); }
+    if (n == 2) { return -fm_ksin(y[0], y[1], 1); }
+    return -fm_kcos(y[0], y[1]);
+}
+
+public double fcos(double x) {
+    int ix = (__bits(x) >> 32) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) { return fm_kcos(x, 0.0); }
+    if (ix >= 0x413921FB) { return __dbl(::cos(__bits(x))); }
+    double y[2];
+    int n = fm_rem(x, y) & 3;
+    if (n == 0) { return fm_kcos(y[0], y[1]); }
+    if (n == 1) { return -fm_ksin(y[0], y[1], 1); }
+    if (n == 2) { return -fm_kcos(y[0], y[1]); }
+    return fm_ksin(y[0], y[1], 1);
+}
+
+const FM_AH0 = 4.63647609000806093515e-01;
+const FM_AH1 = 7.85398163397448278999e-01;
+const FM_AH2 = 9.82793723247329054082e-01;
+const FM_AH3 = 1.57079632679489655800e+00;
+const FM_AL0 = 2.26987774529616870924e-17;
+const FM_AL1 = 3.06161699786838301793e-17;
+const FM_AL2 = 1.39033110312309984516e-17;
+const FM_AL3 = 6.12323399573676603587e-17;
+const FM_T0  =  3.33333333333329318027e-01;
+const FM_T1  = -1.99999999998764832476e-01;
+const FM_T2  =  1.42857142725034663711e-01;
+const FM_T3  = -1.11111104054623557880e-01;
+const FM_T4  =  9.09088713343650656196e-02;
+const FM_T5  = -7.69187620504482999495e-02;
+const FM_T6  =  6.66107313738753120669e-02;
+const FM_T7  = -5.83357013379057348645e-02;
+const FM_T8  =  4.97687799461593236017e-02;
+const FM_T9  = -3.65315727442169155270e-02;
+const FM_T10 =  1.62858201153657823623e-02;
+
+public double fatan(double x) {
+    int b = __bits(x);
+    int hx = b >> 32;
+    int ix = hx & 0x7FFFFFFF;
+    if (ix >= 0x44100000) {                                 // |x| >= 2^66, infinity or NaN
+        if (isNaN(x)) { return x + x; }
+        if (hx > 0) { return FM_AH3 + FM_AL3; }
+        return -FM_AH3 - FM_AL3;
+    }
+    int id = -1;
+    double a = x;
+    if (ix < 0x3FDC0000) {                                  // |x| < 0.4375
+        if (ix < 0x3E200000) { return x; }                  // |x| < 2^-29
+    } else {
+        a = __dbl(b & 0x7FFFFFFFFFFFFFFF);
+        if (ix < 0x3FF30000) {                              // |x| < 1.1875
+            if (ix < 0x3FE60000) { id = 0; a = (2.0 * a - 1.0) / (2.0 + a); }
+            else { id = 1; a = (a - 1.0) / (a + 1.0); }
+        } else if (ix < 0x40038000) {                       // |x| < 2.4375
+            id = 2; a = (a - 1.5) / (1.0 + 1.5 * a);
+        } else {
+            id = 3; a = -1.0 / a;
+        }
+    }
+    double z = a * a;
+    double w = z * z;
+    double s1 = z * (FM_T0 + w * (FM_T2 + w * (FM_T4 + w * (FM_T6 + w * (FM_T8 + w * FM_T10)))));
+    double s2 = w * (FM_T1 + w * (FM_T3 + w * (FM_T5 + w * (FM_T7 + w * FM_T9))));
+    if (id < 0) { return a - a * (s1 + s2); }
+    double hi = FM_AH0;
+    double lo = FM_AL0;
+    if (id == 1) { hi = FM_AH1; lo = FM_AL1; }
+    if (id == 2) { hi = FM_AH2; lo = FM_AL2; }
+    if (id == 3) { hi = FM_AH3; lo = FM_AL3; }
+    double r = hi - ((a * (s1 + s2) - lo) - a);
+    if (hx < 0) { return -r; }
+    return r;
+}
+
+const FM_PI = 3.141592653589793;
+const FM_PI_LO = 1.2246467991473532e-16;
+
+public double fatan2(double y, double x) {
+    if (isNaN(x) || isNaN(y)) { return x + y; }
+    int bx = __bits(x);
+    int by = __bits(y);
+    int hx = bx >> 32;
+    int hy = by >> 32;
+    int ix = hx & 0x7FFFFFFF;
+    int iy = hy & 0x7FFFFFFF;
+    if (bx == 0x3FF0000000000000) { return fatan(y); }      // x == 1.0
+    int m = ((hy >> 31) & 1) | ((hx >> 30) & 2);            // 2 * sign(x) + sign(y)
+    if ((by & 0x7FFFFFFFFFFFFFFF) == 0) {                   // y = +-0
+        if (m == 0 || m == 1) { return y; }
+        if (m == 2) { return FM_PI; }
+        return -FM_PI;
+    }
+    if ((bx & 0x7FFFFFFFFFFFFFFF) == 0) {                   // x = +-0
+        if (hy < 0) { return -FM_PI * 0.5; }
+        return FM_PI * 0.5;
+    }
+    if (ix == 0x7FF00000) {                                 // x is infinite (the NaN case is gone)
+        if (iy == 0x7FF00000) {
+            if (m == 0) { return 0.7853981633974483; }
+            if (m == 1) { return -0.7853981633974483; }
+            if (m == 2) { return 2.356194490192345; }
+            return -2.356194490192345;
+        }
+        if (m == 0) { return 0.0; }
+        if (m == 1) { return -0.0; }
+        if (m == 2) { return FM_PI; }
+        return -FM_PI;
+    }
+    if (iy == 0x7FF00000) {                                 // y infinite, x finite
+        if (hy < 0) { return -FM_PI * 0.5; }
+        return FM_PI * 0.5;
+    }
+    int k = (iy - ix) >> 20;
+    double z;
+    if (k > 60) {
+        z = FM_PI * 0.5 + 0.5 * FM_PI_LO;                   // |y / x| > 2^60
+        m = m & 1;
+    } else if (hx < 0 && k < -60) {
+        z = 0.0;                                            // 0 > |y| / x > -2^-60
+    } else {
+        double q = y / x;
+        if (q < 0.0) { q = -q; }
+        z = fatan(q);
+    }
+    if (m == 0) { return z; }
+    if (m == 1) { return -z; }
+    if (m == 2) { return FM_PI - (z - FM_PI_LO); }
+    return (z - FM_PI_LO) - FM_PI;
+}

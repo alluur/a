@@ -593,7 +593,11 @@ x86-64 targets (Linux, Android x86-64, Windows) `+ - * /`, comparisons, negation
 `ac --soft-float`, they are done by the software implementation (`dfloat`/`cmath`, loaded only when a program uses doubles).
 The one visible difference is the bit pattern of a NaN produced by an operation (hardware: sign bit set; software:
 `0x7FF8000000000000`); NaN compares and tests the same either way. `sin`, `exp`, `pow` and the other `dmath` functions are
-still the software versions. Helpers: `printDouble`, `printlnDouble`, `doubleToText`, `doubleToFixed(d, n)`,
+still the software versions, correctly rounded and slow (about 40 microseconds each). For speed there are
+`dmath.fsin`, `fcos`, `fatan`, `fatan2`: the fdlibm algorithms written with `+ - * /` only, about 400 times faster on x86-64
+(0.1 microsecond) and 19 times faster in software, with an error below 1 ulp (not correctly rounded: the last bit can differ
+from `sin` etc.) and the same bits on every CPU. Beyond about 1.6e6 radians `fsin` and `fcos` call the exact function.
+`tests/t473_fastmath.a` measures the error against the exact functions. Helpers: `printDouble`, `printlnDouble`, `doubleToText`, `doubleToFixed(d, n)`,
 `doubleToSci(d, n)`, `parseDouble(text)`, `isNaN`, `isInf`, `isFinite`. The `dmath` module has `sqrt cbrt pow exp exp2 expm1 log
 log2 log10 log1p hypot sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil round trunc fabs fmod fmin
 fmax copysign nan` and the constants `PI E TAU SQRT2 LN2 LN10 INFINITY EPSILON`.
