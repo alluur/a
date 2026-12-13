@@ -2071,6 +2071,19 @@ parse_primary:
     mov qword [e_type], TY_INT
     mov qword [e_lval], 0
     jmp .out
+; ---- __hwsqrt(i): the bits of the square root of the double whose bits are i (sqrtsd on x86-64, cmath's sqrt elsewhere)
+.hwsqrt:
+    call next_token
+    mov edi, '('
+    call expect
+    call parse_assign
+    call to_rvalue
+    mov edi, ')'
+    call expect
+    call hw_sqrt
+    mov qword [e_type], TY_INT
+    mov qword [e_lval], 0
+    jmp .out
 .dblfn:
     call next_token
     mov edi, '('
@@ -2163,6 +2176,13 @@ parse_primary:
     cmp byte [r13+4], 'l'
     je .dblfn
 .nodbl:
+    cmp r14d, 8
+    jne .nohwsq
+    cmp dword [r13], '__hw'
+    jne .nohwsq
+    cmp dword [r13+4], 'sqrt'
+    je .hwsqrt
+.nohwsq:
     cmp r14d, 8
     jne .nova2
     cmp dword [r13], 'va_c'

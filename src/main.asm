@@ -97,9 +97,11 @@ s_usage:
     db "  -E          print the preprocessed source and stop", 10
     db "  -v CODE     version code used in the default output name (default 1)", 10
     db "  -r TYPE     release type used in the default output name (default debug)", 10
+    db "  --soft-float  do double arithmetic in software on x86-64 too (default there: SSE2 instructions)", 10
     db "  -h          show this help", 10
     db "  --version   show the compiler version", 10
     db 0
+s_soft_float:   db "--soft-float", 0
 s_version_text: db "ac ", VERSION_NAME, 10, 0
 s_err_noinput:  db "no input file (try: ac -h)", 0
 s_err_mixed:    db "object files (.ao) cannot be combined with source files or -c", 0
@@ -1888,6 +1890,14 @@ _start:
     call cstr_eq
     test eax, eax
     jnz .showver
+    mov rdi, rbx
+    mov rsi, s_soft_float
+    call cstr_eq
+    test eax, eax
+    jz .notsoft
+    mov dword [opt_soft_float], 1
+    jmp .arg
+.notsoft:
     cmp word [rbx], 0x442D              ; -D
     je .define
     cmp word [rbx], 0x452D              ; -E
@@ -2445,6 +2455,7 @@ bss_pos_f:      resq 1
 data_base_f:    resq 1
 opt_objs:       resq 64
 opt_E:          resd 1
+opt_soft_float: resd 1
 init_mode:      resd 1
 init_close:     resq 1                      ; the token that ends the initializer list that is being parsed
 defer_n:        resd 1

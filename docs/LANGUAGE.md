@@ -587,8 +587,13 @@ direction saturates: a double of 2^63 or more converted to `uint64` gives 2^63 -
 
 `__bits(d)` returns the 64 raw bits of a double as an `int`; `__dbl(i)` does the reverse.
 
-Arithmetic uses a built-in software implementation (`dfloat`, loaded only when a program uses doubles), so results are bit
-for bit identical on every target. Helpers: `printDouble`, `printlnDouble`, `doubleToText`, `doubleToFixed(d, n)`,
+Arithmetic is IEEE 754 binary64, rounded to nearest even, and gives bit for bit the same results on every target. On
+x86-64 targets (Linux, Android x86-64, Windows) `+ - * /`, comparisons, negation, `int` <-> `double` conversion and
+`dmath.sqrt` are SSE2 instructions (about 25 times faster than software on a simple loop); on the other CPUs, and with
+`ac --soft-float`, they are done by the software implementation (`dfloat`/`cmath`, loaded only when a program uses doubles).
+The one visible difference is the bit pattern of a NaN produced by an operation (hardware: sign bit set; software:
+`0x7FF8000000000000`); NaN compares and tests the same either way. `sin`, `exp`, `pow` and the other `dmath` functions are
+still the software versions. Helpers: `printDouble`, `printlnDouble`, `doubleToText`, `doubleToFixed(d, n)`,
 `doubleToSci(d, n)`, `parseDouble(text)`, `isNaN`, `isInf`, `isFinite`. The `dmath` module has `sqrt cbrt pow exp exp2 expm1 log
 log2 log10 log1p hypot sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil round trunc fabs fmod fmin
 fmax copysign nan` and the constants `PI E TAU SQRT2 LN2 LN10 INFINITY EPSILON`.

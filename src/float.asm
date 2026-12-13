@@ -2,7 +2,8 @@
 ;  float.asm - the type double (and float, which is the same type)
 ;
 ;  A double is an IEEE 754 binary64 held in a normal 64-bit slot (like the "double as int" bit patterns of the cmath module,
-;  so both can be mixed with __bits / __dbl). All arithmetic is done by calls into the soft-float functions of cmath
+;  so both can be mixed with __bits / __dbl). On x86-64 targets the arithmetic is inline SSE2 code (see "x86-64: SSE2" below);
+;  everywhere else, and with --soft-float, it is done by calls into the soft-float functions of cmath
 ;  (dadd dsub dmul ddiv dcmp itod dtoi dneg), which lib/dfloat.a loads when a program mentions double or a floating literal.
 ;  Values are converted between int and double wherever a type is known (assignment, initialisation, arguments, return, casts).
 ; =============================================================================
@@ -18,18 +19,167 @@ fn_itod:  db "itod", 0
 fn_utod:  db "__u2f", 0                ; uint64 to double (lib/std.a): a value of 2^63 or more is not negative
 fn_dtoi:  db "dtoi", 0
 fn_dneg:  db "dneg", 0
+fn_sqrt:  db "sqrt", 0
 CSTR msg_dblop, "operator not available for double (use + - * / and comparisons)"
 CSTR msg_dblmix, "a double can only be combined with an int or a double"
 section .text
 
 ; call_rt1: rdi = name of a runtime function with one argument. A = argument -> A = result
 call_rt1:
+    call hw_unary                      ; x86-64: neg / int->double / double->int inline (returns with CF set when it did)
+    jc .hw
     push rdi
     CG push_a
     pop rdi
     call emit_call_named
     mov edi, 1
     CG drop
+.hw:
+    ret
+
+
+; ---- x86-64: SSE2 instead of the soft-float calls -----------------------------------------------------------------------
+;  + - * / compare, negation and int <-> double are single instructions. SSE2 arithmetic is IEEE 754 binary64 with round to
+;  nearest even, so every result is bit for bit the one of the soft-float functions, except the bits of a NaN (the hardware's
+;  default NaN has the sign bit set, the soft one is 0x7FF8000000000000). The conversion double -> int saturates like dtoi:
+;  the instruction's "integer indefinite" answer is sent to the soft dtoi, which knows the right value for NaN and overflow.
+;  Other targets, and `--soft-float`, use the calls to cmath.
+; hw_active: CF = 1 when the current target gets inline hardware code
+hw_active:
+    cmp dword [arch], ARCH_X64
+    jne .no
+    cmp dword [opt_soft_float], 0
+    jne .no
+    stc
+    ret
+.no:
+    clc
+    ret
+
+; hw_unary: rdi = soft function name. Handles dneg, itod, dtoi inline: A -> A. CF = 1 when done (nothing else changed), CF = 0 when
+; the call has to be emitted (rdi is kept)
+hw_unary:
+    call hw_active
+    jnc .no
+    cmp rdi, fn_dneg
+    je .neg
+    cmp rdi, fn_itod
+    je .itod
+    cmp rdi, fn_dtoi
+    je .dtoi
+.no:
+    clc
+    ret
+.neg:
+    EM 0x48, 0x0F, 0xBA, 0xF8, 0x3F     ; btc rax, 63
+    stc
+    ret
+.itod:
+    EM 0xF2, 0x48, 0x0F, 0x2A, 0xC0     ; cvtsi2sd xmm0, rax
+    EM 0x66, 0x48, 0x0F, 0x7E, 0xC0     ; movq rax, xmm0
+    stc
+    ret
+.dtoi:
+    push rax
+    push rdx
+    push rdi
+    EM 0x66, 0x48, 0x0F, 0x6E, 0xC0     ; movq xmm0, rax
+    EM 0xF2, 0x48, 0x0F, 0x2C, 0xC0     ; cvttsd2si rax, xmm0
+    EM 0x48, 0x89, 0xC1                 ; mov rcx, rax
+    EM 0x48, 0xF7, 0xD9                 ; neg rcx          (overflow flag only for 0x8000000000000000)
+    mov rdx, [code_pos]
+    push rdx
+    EM 0x71, 0x00                       ; jno .done
+    EM 0x66, 0x48, 0x0F, 0x7E, 0xC0     ; movq rax, xmm0   (the argument again)
+    CG push_a
+    mov rdi, fn_dtoi
+    call emit_call_named
+    mov edi, 1
+    CG drop
+    pop rdx
+    mov rax, [code_pos]
+    sub rax, rdx
+    sub rax, 2
+    mov [code_buf + rdx + 1], al
+    pop rdi
+    pop rdx
+    pop rax
+    stc
+    ret
+
+; hw_sqrt: A = the bits of a double -> A = the bits of its square root (correctly rounded either way)
+hw_sqrt:
+    call hw_active
+    jnc .soft
+    EM 0x66, 0x48, 0x0F, 0x6E, 0xC0     ; movq xmm0, rax
+    EM 0xF2, 0x0F, 0x51, 0xC0           ; sqrtsd xmm0, xmm0
+    EM 0x66, 0x48, 0x0F, 0x7E, 0xC0     ; movq rax, xmm0
+    ret
+.soft:
+    mov rdi, fn_sqrt
+    jmp call_rt1
+
+; hw_binop: ebx = operator, the stack holds left, right (right on top): A = result (a double, or a bool for a comparison).
+; The caller drops the two slots.
+hw_binop:
+    EM 0xF3, 0x0F, 0x7E, 0x44, 0x24, 0x08   ; movq xmm0, [rsp + 8]   (left)
+    EM 0xF3, 0x0F, 0x7E, 0x0C, 0x24         ; movq xmm1, [rsp]       (right)
+    cmp ebx, '+'
+    jne .n1
+    EM 0xF2, 0x0F, 0x58, 0xC1               ; addsd xmm0, xmm1
+    jmp .res
+.n1:
+    cmp ebx, '-'
+    jne .n2
+    EM 0xF2, 0x0F, 0x5C, 0xC1               ; subsd
+    jmp .res
+.n2:
+    cmp ebx, '*'
+    jne .n3
+    EM 0xF2, 0x0F, 0x59, 0xC1               ; mulsd
+    jmp .res
+.n3:
+    cmp ebx, '/'
+    jne .cmp
+    EM 0xF2, 0x0F, 0x5E, 0xC1               ; divsd
+.res:
+    EM 0x66, 0x48, 0x0F, 0x7E, 0xC0         ; movq rax, xmm0
+    ret
+.cmp:
+    ; < and <= compare (right, left) so that "above" is false for an unordered pair (a NaN sets CF = ZF = PF = 1)
+    cmp ebx, '<'
+    je .rl
+    cmp ebx, T_LE
+    je .rl
+    EM 0x66, 0x0F, 0x2E, 0xC1               ; ucomisd xmm0, xmm1   (left, right)
+    jmp .flags
+.rl:
+    EM 0x66, 0x0F, 0x2E, 0xC8               ; ucomisd xmm1, xmm0   (right, left)
+.flags:
+    cmp ebx, T_EQ
+    je .eq
+    cmp ebx, T_NE
+    je .ne
+    cmp ebx, '<'
+    je .above
+    cmp ebx, '>'
+    je .above
+    EM 0x0F, 0x93, 0xC0                     ; setae al   (<= and >=)
+    jmp .zx
+.above:
+    EM 0x0F, 0x97, 0xC0                     ; seta al    (< and >)
+    jmp .zx
+.eq:
+    EM 0x0F, 0x94, 0xC0                     ; sete al
+    EM 0x0F, 0x9B, 0xC1                     ; setnp cl
+    EM 0x20, 0xC8                           ; and al, cl
+    jmp .zx
+.ne:
+    EM 0x0F, 0x95, 0xC0                     ; setne al
+    EM 0x0F, 0x9A, 0xC1                     ; setp cl
+    EM 0x08, 0xC8                           ; or al, cl
+.zx:
+    EM 0x0F, 0xB6, 0xC0                     ; movzx eax, al
     ret
 
 ; is_intlike: rdi = type -> eax = 1 for plain int, char, bool (also enums)
@@ -101,6 +251,18 @@ coerce_to:
 
 ; double_to_bool: A = a double -> A = (A != 0.0), e_type = bool
 double_to_bool:
+    call hw_active
+    jnc .soft
+    EM 0x66, 0x48, 0x0F, 0x6E, 0xC0     ; movq xmm0, rax
+    EM 0x66, 0x0F, 0x57, 0xC9           ; xorpd xmm1, xmm1
+    EM 0x66, 0x0F, 0x2E, 0xC1           ; ucomisd xmm0, xmm1
+    EM 0x0F, 0x95, 0xC0                 ; setne al
+    EM 0x0F, 0x9A, 0xC1                 ; setp cl      (NaN is true, like dcmp's "unordered")
+    EM 0x08, 0xC8                       ; or al, cl
+    EM 0x0F, 0xB6, 0xC0                 ; movzx eax, al
+    mov qword [e_type], TY_BOOL
+    ret
+.soft:
     CG push_a
     xor edi, edi
     CG imm_a
@@ -208,7 +370,26 @@ float_binop:
     CG push_b
 .call:
     pop rdi
+    call hw_active
+    jc .hw
     call emit_call_named
+    jmp .called
+.hw:
+    call hw_binop
+    mov edi, 2
+    CG drop
+    mov qword [e_type], TY_DOUBLE
+    cmp ebx, '+'
+    je .done
+    cmp ebx, '-'
+    je .done
+    cmp ebx, '*'
+    je .done
+    cmp ebx, '/'
+    je .done
+    mov qword [e_type], TY_BOOL
+    jmp .done
+.called:
     mov edi, 2
     CG drop
     mov qword [e_type], TY_DOUBLE
