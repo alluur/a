@@ -46,7 +46,8 @@ Created by [Aytict](https://aytict.fi).
 ## Quick start
 
 Requirements to **build the compiler**: `nasm` (2.14 or newer), `ld` (binutils) and `make`.
-The compiler itself runs on **Linux x86-64**.
+The compiler itself runs on **Linux x86-64**, and as a **native ARM64 program** (Termux, Android, Linux ARM64:
+see [Native ARM64 compiler](#native-arm64-compiler-termux)).
 
 ```sh
 make                       # builds build/ac
@@ -66,6 +67,19 @@ sudo dpkg -i dist/a-1-release.deb dist/a-lang-common-1-release.deb
 `a-lang` is Architecture: amd64 because `ac` is itself x86-64 code (it cross-compiles to other CPUs,
 but only runs on one). `a-lang-common` is Architecture: all, so it installs on any machine on its
 own, e.g. to read the docs and browse the examples where `ac` cannot run.
+
+### Native ARM64 compiler (Termux)
+
+`ac` is x86-64 machine code, so it is translated ahead of time into a native AArch64 program
+(`tools/ac-arm64/x2a.py`; see `tools/ac-arm64/README.md`). The result needs **no emulator, no
+libraries and no dependencies**: it runs directly on a phone and writes the same bytes as the x86-64
+compiler (the tests compile every example with both and compare the files).
+
+```sh
+make build/ac-arm64        # needs python3 + capstone + pyelftools and clang's llvm-mc tools; -> build/ac-arm64
+make test-arm64            # byte-for-byte comparison with the x86-64 compiler (needs qemu-aarch64 on an x86-64 host)
+make deb-termux            # -> dist/a-1-release.termux-aarch64.deb  (pkg install ./a-1-release.termux-aarch64.deb)
+```
 
 ### Compiling for every platform
 
@@ -230,7 +244,7 @@ Version 0.1.0 is deliberately small. Known limitations — all of them are on th
   mistakes are reported with the source line.
 * **Android:** executables run from `adb shell` or Termux. Packaging as an `.apk` is not
   implemented yet (it needs a shared-library output and signing).
-* The compiler **runs on Linux x86-64** (on other hosts use QEMU or a container).
+* The compiler **runs on Linux x86-64** and, translated, natively on **ARM64** (Linux, Android/Termux). Other hosts: use QEMU or a container.
 * Windows executables were verified under **Wine**; Android/ARM64 executables under **QEMU user
   mode**. Real-device reports are very welcome.
 

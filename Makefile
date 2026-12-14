@@ -9,7 +9,11 @@
 #    make book       the book (HTML + EPUB)       -> dist/a-docs-<code>-<release>.zip, dist/a-book-<code>-<release>.epub
 #    make deb        Debian packages              -> dist/a-<code>-<release>.deb (amd64, the compiler)
 #                                                     dist/a-lang-common-<code>-<release>.deb (all, docs/book/examples)
-#    make deb-termux Termux package (aarch64)             -> dist/a-<code>-<release>.termux-aarch64.deb (needs qemu-user-x86-64 on the phone)
+#    make build/ac-arm64   the compiler as a NATIVE AArch64 program (translated from build/ac by tools/ac-arm64/x2a.py;
+#                          needs python3 with capstone + pyelftools and llvm-mc/llvm-objcopy/llvm-nm/llvm-readobj)
+#    make dist-arm64       -> dist/ac-<code>-<release>.arm64.elf
+#    make test-arm64       compile every example/test with both compilers (qemu-aarch64) and compare the files byte for byte
+#    make deb-termux       Termux package for aarch64, no dependencies -> dist/a-<code>-<release>.termux-aarch64.deb
 #    make install    install to $(PREFIX) (default /usr/local)
 #
 #  Output files follow  {app_name}-{version-code}-{release-type}.{ext}
@@ -80,7 +84,20 @@ book: build/ac
 book-samples: build/ac
 	python3 docs/book/tools/samples.py --ac build/ac
 
-deb-termux: build/ac
+build/ac-arm64: build/ac tools/ac-arm64/x2a.py
+	python3 tools/ac-arm64/x2a.py build/ac build/ac.o build/ac-arm64
+
+dist-arm64: build/ac-arm64
+	@mkdir -p dist
+	cp build/ac-arm64 dist/ac-$(STEM).arm64.elf
+	@ls -l dist/ac-$(STEM).arm64.elf
+
+test-arm64: build/ac-arm64
+	python3 tools/ac-arm64/test_x87.py
+	python3 tools/ac-arm64/fuzzfloat.py build/ac build/ac-arm64
+	python3 tools/ac-arm64/difftest.py build/ac build/ac-arm64 -t linux -t android -t windows -t linux-arm64 -t linux-riscv64
+
+deb-termux: build/ac-arm64
 	@mkdir -p dist
 	packaging/termux/mkdeb-termux.sh dist/a-$(STEM).termux-aarch64.deb $(VERSION_NAME) $(VERSION_CODE)
 
@@ -93,4 +110,4 @@ install: build/ac
 clean:
 	rm -rf build dist
 
-.PHONY: all test test-all examples dist deb book book-samples install clean
+.PHONY: all test test-all examples dist dist-arm64 test-arm64 deb-termux deb book book-samples install clean
