@@ -87,6 +87,8 @@ make deb-termux            # -> dist/a-1-release.termux-aarch64.deb  (pkg instal
 ac hello.a                          # Linux x86-64        -> hello-1-debug.elf
 ac -t linux-arm64 hello.a           # Linux ARM64         -> hello-1-debug.arm64.elf
 ac -t windows hello.a               # Windows x86-64      -> hello-1-debug.exe
+ac hello.a                          # default: the CPU running ac (ARM64 on Termux -> hello-1-debug.arm64.elf)
+ac -t arm64 -o hello hello.a        # force ARM64 (also: x64, riscv64, loongarch64, native)
 ac -t android hello.a               # Android ARM64       -> hello-1-debug.bin
 ac -t linux-riscv64 hello.a         # Linux RISC-V 64     -> hello-1-debug.riscv64.elf
 ac -t linux-loongarch64 hello.a     # Linux LoongArch64   -> hello-1-debug.loongarch64.elf

@@ -26,6 +26,16 @@ s_android_rv64: db "android-rv64", 0
 s_linux_loong:  db "linux-loongarch64", 0
 s_linux_la64:   db "linux-la64", 0
 s_android_loong: db "android-loongarch64", 0
+s_arm64:        db "arm64", 0
+s_aarch64:      db "aarch64", 0
+s_x64:          db "x64", 0
+s_x86_64:       db "x86_64", 0
+s_amd64:        db "amd64", 0
+s_native:       db "native", 0
+s_riscv64:      db "riscv64", 0
+s_loongarch64:  db "loongarch64", 0
+s_dd_target:    db "--target", 0
+s_dd_output:    db "--output", 0
 s_ext_arm_elf:  db ".arm64.elf", 0
 s_ext_x64_bin:  db ".x64.bin", 0
 s_ext_rv_elf:   db ".riscv64.elf", 0
@@ -41,6 +51,20 @@ target_table:
     dd TGT_LINUX, ARCH_X64
     dq s_linux_arm64
     dd TGT_LINUX, ARCH_A64
+    dq s_arm64
+    dd TGT_LINUX, ARCH_A64
+    dq s_aarch64
+    dd TGT_LINUX, ARCH_A64
+    dq s_x64
+    dd TGT_LINUX, ARCH_X64
+    dq s_x86_64
+    dd TGT_LINUX, ARCH_X64
+    dq s_amd64
+    dd TGT_LINUX, ARCH_X64
+    dq s_riscv64
+    dd TGT_LINUX, ARCH_RV64
+    dq s_loongarch64
+    dd TGT_LINUX, ARCH_LA64
     dq s_linux_riscv64
     dd TGT_LINUX, ARCH_RV64
     dq s_linux_rv64
@@ -89,9 +113,13 @@ s_usage:
     db 10
     db "Options:", 10
     db "  -o FILE     output file (default: NAME-VERSION-RELEASE.EXT)", 10
-    db "  -t TARGET   linux (default) | windows | android | linux-arm64 | android-x64 |", 10
+    db "  -t TARGET   native (default) | linux | windows | android | linux-arm64 | android-x64 |", 10
     db "              linux-riscv64 | android-riscv64 | linux-loongarch64 | android-loongarch64", 10
     db "              linux = linux-x64, android = android-arm64, windows = windows x64", 10
+    db "              arm64 / aarch64, x64 / x86_64, riscv64, loongarch64 = Linux for that CPU", 10
+    db "              native = Linux for the CPU this compiler runs on (the default; an ARM64", 10
+    db "              compiler such as the Termux one builds ARM64 programs by default)", 10
+    db "  --target T, --output F   long forms of -t and -o", 10
     db "  -c          compile to an object file instead of a program", 10
     db "  -D NAME[=V] define a preprocessor macro (may be repeated)", 10
     db "  -E          print the preprocessed source and stop", 10
@@ -1847,6 +1875,32 @@ _start:
     lea r15, [rsp+8]                        ; argv
     mov qword [opt_version], s_ver_default
     mov qword [opt_release], s_rel_default
+    ; Host CPU: the kernel passes AT_PLATFORM (auxv type 15) after argv/envp. "aarch64" -> ARM64.
+    lea rax, [r15+r14*8+8]                  ; first envp entry
+.skipenv:
+    cmp qword [rax], 0
+    je .envdone
+    add rax, 8
+    jmp .skipenv
+.envdone:
+    add rax, 8                              ; first auxv entry
+.auxloop:
+    mov rcx, [rax]
+    test rcx, rcx
+    jz .auxdone
+    cmp rcx, 15
+    je .auxplat
+    add rax, 16
+    jmp .auxloop
+.auxplat:
+    mov rdi, [rax+8]
+    mov rsi, s_aarch64
+    call cstr_eq
+    test eax, eax
+    jz .auxdone
+    mov dword [host_arch], ARCH_A64
+    mov dword [arch], ARCH_A64              ; default target = host CPU
+.auxdone:
     mov r13d, 1
 .arg:
     cmp r13, r14
@@ -1860,6 +1914,16 @@ _start:
     jnz .o
     mov rdi, rbx
     mov rsi, s_dash_t
+    call cstr_eq
+    test eax, eax
+    jnz .t
+    mov rdi, rbx
+    mov rsi, s_dd_output
+    call cstr_eq
+    test eax, eax
+    jnz .o
+    mov rdi, rbx
+    mov rsi, s_dd_target
     call cstr_eq
     test eax, eax
     jnz .t
@@ -1962,6 +2026,16 @@ _start:
     jmp .arg
 .t: call .value
     mov rbx, rax
+    mov rdi, rbx
+    mov rsi, s_native
+    call cstr_eq
+    test eax, eax
+    jz .tn
+    mov dword [target], TGT_LINUX
+    mov eax, [host_arch]
+    mov [arch], eax
+    jmp .arg
+.tn:
     mov r12, target_table
 .tt:
     mov rsi, [r12]
@@ -2375,6 +2449,7 @@ cur_src_base:   resq 1
 tk_start:       resq 1
 cg_vt:          resq CGI_COUNT
 arch:           resd 1
+host_arch:      resd 1
 slot_bytes:     resd 1
 stack_limit:    resq 1
 cur_file_name:  resq 1

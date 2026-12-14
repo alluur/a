@@ -1,5 +1,10 @@
 # Targets: Linux, Windows and Android
 
+**Default target:** the CPU the compiler itself runs on (Linux). The Termux `ac` is an ARM64 program, so
+`ac hello.a` produces an ARM64 executable there; on x86-64 it produces x86-64. Pick another with
+`-t`/`--target` (`arm64`, `aarch64`, `x64`, `x86_64`, `riscv64`, `loongarch64`, `native`, or any name below) and
+name the output with `-o`/`--output`.
+
 The compiler (`ac`) runs on **Linux x86-64** and writes executables for every target below,
 so it doubles as a cross compiler. Pick the target with `-t`:
 

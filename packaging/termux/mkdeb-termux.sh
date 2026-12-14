@@ -40,7 +40,7 @@ cp -r examples/. "$DOC/examples/"
 cat > "$DOC/README.termux" <<TXT
 A compiler for Termux (AArch64)
 ===============================
-  ac -t android hello.a -o hello       native ARM64 program for this device
+  ac hello.a -o hello                  native ARM64 program for this device (default target)
   ./hello
 
 ac is a native ARM64 program: nothing else needs to be installed. Documentation:
