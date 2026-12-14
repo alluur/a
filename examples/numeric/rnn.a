@@ -1,0 +1,481 @@
+// rnn: a recurrent neural network (Elman RNN) in double precision, with back-propagation through time.      ac examples/numeric/rnn.a -o rnn
+//
+//   h[t] = tanh(Wxh x[t] + Whh h[t-1] + bh)          the hidden state: the memory of the network
+//   y[t] = Why h[t] + by                             the output at step t (linear, so any real number)
+//   loss = 1/2 * sum over t and k of (y[t][k] - target[t][k])^2 / T          (mean squared error per sequence)
+//
+// Training (Rnn.train) uses mini-batches, full back-propagation through time, global gradient-norm clipping (against exploding
+// gradients) and the Adam optimizer. Everything is plain double arithmetic; sequences are flat arrays: step t of a sequence
+// starts at x[t * inputs]. The same seed gives the same network and the same training run on every target.
+//
+// Usage
+//   rnn                           demo 1: learn to continue a sine wave, demo 2: a memory task (output = the input of the previous step)
+//   rnn FILE [options]            train on the numbers in FILE (spaces, commas or newlines between them) to predict the next value of the
+//                                 series, then print a forecast
+//   options:  -H N   hidden units (default 16)      -e N   epochs (default 300)         -l R   learning rate (default 0.01)
+//             -w N   window length in steps (default 16)    -f N   steps to forecast (default 10)     -s N   random seed (default 1)
+//             -o OUT save the trained network to OUT (text file)     -i IN   start from a saved network (needs the same -H); -e 0 only evaluates
+//             -q   quiet: only the final summary
+//
+// As a library: copy class Rnn, or  a_import('rnn.a');  then
+//   Rnn* net = new Rnn(1, 16, 1, 42);                     // 1 input, 16 hidden units, 1 output, seed 42
+//   double loss = net->train(xs, ts, count, T, 300, 0.01, 50);   // count sequences of T steps; print the loss every 50 epochs (0 = silent)
+//   net->reset();  net->step(x, y);                       // run one step at a time; the hidden state is kept between calls
+import asys;
+import dmath;
+import rng;
+
+class Rnn {
+    public int nIn;
+    public int nHid;
+    public int nOut;
+    public int nParams;
+    public double* p;               // all parameters in one block:  Wxh (nHid*nIn) | Whh (nHid*nHid) | Why (nOut*nHid) | bh (nHid) | by (nOut)
+    public double* wxh;
+    public double* whh;
+    public double* why;
+    public double* bh;
+    public double* by;
+    public double* g;               // gradients, same layout as p
+    public double* gxh;
+    public double* ghh;
+    public double* ghy;
+    public double* gbh;
+    public double* gby;
+    public double* mom;             // Adam: first moment
+    public double* vel;             // Adam: second moment
+    public int adamStep;
+    public double beta1;
+    public double beta2;
+    public double clip;             // largest allowed gradient norm of a mini-batch (0 = no clipping)
+    public int batchSize;           // sequences per optimizer step
+    public double* state;           // the hidden state kept between step() calls
+    private double* hs;             // hidden states of the last forward(): (T + 1) * nHid, entry 0 is the zero start state
+    private double* ys;             // outputs of the last forward(): T * nOut
+    private double* dh;             // work vectors of backward()
+    private double* dhn;
+    private int capT;
+    private rng.Xoshiro256* rnd;
+
+    public Rnn(int inputs, int hidden, int outputs, int seed) {
+        nIn = inputs; nHid = hidden; nOut = outputs;
+        nParams = hidden * inputs + hidden * hidden + outputs * hidden + hidden + outputs;
+        p = (double*) alloc(nParams * 8);
+        g = (double*) alloc(nParams * 8);
+        mom = (double*) alloc(nParams * 8);
+        vel = (double*) alloc(nParams * 8);
+        wxh = p;
+        whh = &p[hidden * inputs];
+        why = &p[hidden * inputs + hidden * hidden];
+        bh = &p[hidden * inputs + hidden * hidden + outputs * hidden];
+        by = &p[hidden * inputs + hidden * hidden + outputs * hidden + hidden];
+        gxh = g;
+        ghh = &g[hidden * inputs];
+        ghy = &g[hidden * inputs + hidden * hidden];
+        gbh = &g[hidden * inputs + hidden * hidden + outputs * hidden];
+        gby = &g[hidden * inputs + hidden * hidden + outputs * hidden + hidden];
+        state = (double*) alloc(hidden * 8);
+        dh = (double*) alloc(hidden * 8);
+        dhn = (double*) alloc(hidden * 8);
+        beta1 = 0.9;
+        beta2 = 0.999;
+        clip = 5.0;
+        batchSize = 8;
+        capT = 0;
+        rnd = new rng.Xoshiro256(seed);
+        initWeights();
+    }
+
+    // Glorot-style start: input and output weights ~ N(0, 1/fanIn); recurrent weights ~ N(0, 0.5/hidden), small enough that the memory fades
+    // instead of blowing up; biases 0
+    public void initWeights() {
+        double sx = dmath.sqrt(1.0 / (double) (nIn + 1));
+        double sh = dmath.sqrt(0.5 / (double) nHid);
+        double sy = dmath.sqrt(1.0 / (double) nHid);
+        for (int k = 0; k < nHid * nIn; k++) { wxh[k] = rnd->normal() * sx; }
+        for (int k = 0; k < nHid * nHid; k++) { whh[k] = rnd->normal() * sh; }
+        for (int k = 0; k < nOut * nHid; k++) { why[k] = rnd->normal() * sy; }
+        for (int k = 0; k < nHid; k++) { bh[k] = 0.0; }
+        for (int k = 0; k < nOut; k++) { by[k] = 0.0; }
+        for (int k = 0; k < nParams; k++) { mom[k] = 0.0; vel[k] = 0.0; }
+        adamStep = 0;
+        reset();
+    }
+
+    // forget everything: the hidden state becomes 0 again
+    public void reset() {
+        for (int j = 0; j < nHid; j++) { state[j] = 0.0; }
+    }
+
+    // One time step with the kept hidden state: reads nIn numbers from x, writes nOut numbers to y (y may be null).
+    public void step(double* x, double* y) {
+        double* nh = dhn;
+        for (int j = 0; j < nHid; j++) {
+            double s = bh[j];
+            for (int i = 0; i < nIn; i++) { s += wxh[j * nIn + i] * x[i]; }
+            for (int i = 0; i < nHid; i++) { s += whh[j * nHid + i] * state[i]; }
+            nh[j] = dmath.tanh(s);
+        }
+        for (int j = 0; j < nHid; j++) { state[j] = nh[j]; }
+        if (y != null) {
+            for (int k = 0; k < nOut; k++) {
+                double s = by[k];
+                for (int j = 0; j < nHid; j++) { s += why[k * nHid + j] * state[j]; }
+                y[k] = s;
+            }
+        }
+    }
+
+    private void reserve(int T) {
+        if (T <= capT) { return; }
+        hs = (double*) alloc((T + 1) * nHid * 8);
+        ys = (double*) alloc(T * nOut * 8);
+        capT = T;
+    }
+
+    // Runs T steps from the zero state and remembers every hidden state for backward(). Returns the loss when targets ts are given
+    // (T * nOut numbers), otherwise 0. The outputs are in ys (see output()).
+    public double forward(double* xs, double* ts, int T) {
+        reserve(T);
+        for (int j = 0; j < nHid; j++) { hs[j] = 0.0; }
+        double loss = 0.0;
+        for (int t = 0; t < T; t++) {
+            double* hp = &hs[t * nHid];
+            double* h = &hs[(t + 1) * nHid];
+            double* x = &xs[t * nIn];
+            for (int j = 0; j < nHid; j++) {
+                double s = bh[j];
+                for (int i = 0; i < nIn; i++) { s += wxh[j * nIn + i] * x[i]; }
+                for (int i = 0; i < nHid; i++) { s += whh[j * nHid + i] * hp[i]; }
+                h[j] = dmath.tanh(s);
+            }
+            for (int k = 0; k < nOut; k++) {
+                double s = by[k];
+                for (int j = 0; j < nHid; j++) { s += why[k * nHid + j] * h[j]; }
+                ys[t * nOut + k] = s;
+                if (ts != null) { double e = s - ts[t * nOut + k]; loss += 0.5 * e * e; }
+            }
+        }
+        return loss / (double) T;
+    }
+
+    // output k of step t of the last forward()
+    public double output(int t, int k) { return ys[t * nOut + k]; }
+
+    // Back-propagation through time for the sequence of the last forward(xs, ts, T): ADDS the gradient of the loss to g.
+    public void backward(double* xs, double* ts, int T) {
+        double inv = 1.0 / (double) T;
+        for (int j = 0; j < nHid; j++) { dhn[j] = 0.0; }          // dhn: gradient arriving from step t+1 through Whh
+        for (int t = T - 1; t >= 0; t--) {
+            double* h = &hs[(t + 1) * nHid];
+            double* hp = &hs[t * nHid];
+            double* x = &xs[t * nIn];
+            for (int j = 0; j < nHid; j++) { dh[j] = dhn[j]; }
+            for (int k = 0; k < nOut; k++) {
+                double dy = (ys[t * nOut + k] - ts[t * nOut + k]) * inv;
+                gby[k] += dy;
+                for (int j = 0; j < nHid; j++) {
+                    ghy[k * nHid + j] += dy * h[j];
+                    dh[j] += dy * why[k * nHid + j];
+                }
+            }
+            for (int j = 0; j < nHid; j++) { dhn[j] = 0.0; }
+            for (int j = 0; j < nHid; j++) {
+                double dz = dh[j] * (1.0 - h[j] * h[j]);           // through tanh
+                gbh[j] += dz;
+                for (int i = 0; i < nIn; i++) { gxh[j * nIn + i] += dz * x[i]; }
+                for (int i = 0; i < nHid; i++) {
+                    ghh[j * nHid + i] += dz * hp[i];
+                    dhn[i] += dz * whh[j * nHid + i];
+                }
+            }
+        }
+    }
+
+    public void zeroGrad() {
+        for (int k = 0; k < nParams; k++) { g[k] = 0.0; }
+    }
+
+    // One Adam update with the gradient in g, which holds the sum over `n` sequences (so it is averaged here). Returns the gradient norm
+    // before clipping.
+    public double update(double lr, int n) {
+        double inv = 1.0 / (double) n;
+        double norm2 = 0.0;
+        for (int k = 0; k < nParams; k++) { g[k] *= inv; norm2 += g[k] * g[k]; }
+        double norm = dmath.sqrt(norm2);
+        if (clip > 0.0 && norm > clip) {
+            double f = clip / norm;
+            for (int k = 0; k < nParams; k++) { g[k] *= f; }
+        }
+        adamStep++;
+        double c1 = 1.0 - dmath.pow(beta1, (double) adamStep);
+        double c2 = 1.0 - dmath.pow(beta2, (double) adamStep);
+        for (int k = 0; k < nParams; k++) {
+            mom[k] = beta1 * mom[k] + (1.0 - beta1) * g[k];
+            vel[k] = beta2 * vel[k] + (1.0 - beta2) * g[k] * g[k];
+            p[k] -= lr * (mom[k] / c1) / (dmath.sqrt(vel[k] / c2) + 1e-8);
+        }
+        return norm;
+    }
+
+    // One optimizer step on a single sequence of T steps (any length). Returns its loss before the update.
+    public double trainSequence(double* xs, double* ts, int T, double lr) {
+        zeroGrad();
+        double loss = forward(xs, ts, T);
+        backward(xs, ts, T);
+        update(lr, 1);
+        return loss;
+    }
+
+    // Mean loss over `count` sequences of T steps each (xs: count * T * nIn numbers, ts: count * T * nOut), no training.
+    public double evaluate(double* xs, double* ts, int count, int T) {
+        double sum = 0.0;
+        for (int s = 0; s < count; s++) { sum += forward(&xs[s * T * nIn], &ts[s * T * nOut], T); }
+        return sum / (double) count;
+    }
+
+    // THE TRAINING FUNCTION. Trains on `count` sequences of T steps (xs: count * T * nIn numbers, ts: count * T * nOut targets) for
+    // `epochs` passes over the data, in shuffled mini-batches of batchSize sequences, with learning rate lr. printEvery > 0 prints the
+    // loss every that many epochs. Returns the mean loss of the last epoch. Can be called again to train further.
+    public double train(double* xs, double* ts, int count, int T, int epochs, double lr, int printEvery) {
+        if (count < 1 || T < 1) { return 0.0; }
+        int* order = (int*) alloc(count * 8);
+        for (int i = 0; i < count; i++) { order[i] = i; }
+        double last = 0.0;
+        for (int e = 1; e <= epochs; e++) {
+            rnd->shuffle(order, count);
+            double sum = 0.0;
+            int i = 0;
+            while (i < count) {
+                int n = batchSize;
+                if (i + n > count) { n = count - i; }
+                zeroGrad();
+                for (int b = 0; b < n; b++) {
+                    int s = order[i + b];
+                    sum += forward(&xs[s * T * nIn], &ts[s * T * nOut], T);
+                    backward(&xs[s * T * nIn], &ts[s * T * nOut], T);
+                }
+                update(lr, n);
+                i += n;
+            }
+            last = sum / (double) count;
+            if (printEvery > 0 && (e % printEvery == 0 || e == 1 || e == epochs)) {
+                println($"  epoch {e}/{epochs}   loss {last:.6f}");
+            }
+        }
+        return last;
+    }
+
+    // Text file: "RNN1 inputs hidden outputs" then every parameter on its own line (shortest text that reads back exactly)
+    public bool save(char* path) {
+        int cap = 64 + nParams * 32;
+        char* buf = alloc(cap);
+        int n = format(buf, cap, "RNN1 %d %d %d\n", nIn, nHid, nOut);
+        for (int k = 0; k < nParams; k++) { n += format(&buf[n], cap - n, "%v\n", p[k]); }
+        return asys.writeFile(path, buf, n) >= 0;
+    }
+
+    // Reads a file written by save(); the sizes in it must match this network. Returns false on any problem.
+    public bool load(char* path) {
+        int len = 0;
+        char* t = asys.readFile(path, &len);
+        if (t == null) { return false; }
+        int pos = 0;
+        char tok[64];
+        // header
+        if (!nextToken(t, len, &pos, tok) || !streq(tok, "RNN1")) { return false; }
+        int dims[3];
+        for (int i = 0; i < 3; i++) {
+            if (!nextToken(t, len, &pos, tok)) { return false; }
+            dims[i] = atoi(tok);
+        }
+        if (dims[0] != nIn || dims[1] != nHid || dims[2] != nOut) { return false; }
+        double* tmp = (double*) alloc(nParams * 8);      // all or nothing: a damaged file must not leave half a network
+        for (int k = 0; k < nParams; k++) {
+            if (!nextToken(t, len, &pos, tok)) { return false; }
+            tmp[k] = parseDouble(tok);
+            if (isNaN(tmp[k]) || isInf(tmp[k])) { return false; }
+        }
+        for (int k = 0; k < nParams; k++) { p[k] = tmp[k]; }
+        reset();
+        return true;
+    }
+}
+
+// Next whitespace/comma separated word of text[0 .. len) into tok (at most 63 characters). false at the end of the text.
+bool nextToken(char* text, int len, int* pos, char* tok) {
+    int i = *pos;
+    while (i < len && (text[i] == ' ' || text[i] == '\n' || text[i] == '\r' || text[i] == '\t' || text[i] == ',' || text[i] == ';')) { i++; }
+    if (i >= len) { *pos = i; return false; }
+    int n = 0;
+    while (i < len && !(text[i] == ' ' || text[i] == '\n' || text[i] == '\r' || text[i] == '\t' || text[i] == ',' || text[i] == ';')) {
+        if (n < 63) { tok[n] = text[i]; n++; }
+        i++;
+    }
+    tok[n] = 0;
+    *pos = i;
+    return true;
+}
+
+// ---- demos and the command line ------------------------------------------------------------------------------------------------------------
+
+// Builds windows over a series: sequence s is series[s .. s+W), its target is the series shifted by one step (series[s+1 .. s+W]).
+// Returns the number of windows; xs and ts must have room for (n - W) * W numbers.
+int makeWindows(double* series, int n, int W, double* xs, double* ts) {
+    int count = n - W;
+    for (int s = 0; s < count; s++) {
+        for (int t = 0; t < W; t++) {
+            xs[s * W + t] = series[s + t];
+            ts[s * W + t] = series[s + t + 1];
+        }
+    }
+    return count;
+}
+
+// Warms the network up on `seed` steps of the series, then runs it freely: every prediction becomes the next input.
+void forecast(Rnn* net, double* series, int n, int steps, double* out) {
+    net->reset();
+    double y = 0.0;
+    for (int t = 0; t < n; t++) { net->step(&series[t], &y); }
+    for (int k = 0; k < steps; k++) {
+        out[k] = y;
+        net->step(&y, &y);
+    }
+}
+
+void demoSine() {
+    println("== demo 1: continue a sine wave (1 input, 10 hidden units, 1 output) ==");
+    int n = 60;
+    int W = 16;
+    double* series = (double*) alloc((n + 1) * 8);
+    for (int i = 0; i < n; i++) { series[i] = 0.8 * dmath.sin(0.35 * (double) i); }
+    double* xs = (double*) alloc(n * W * 8);
+    double* ts = (double*) alloc(n * W * 8);
+    int count = makeWindows(series, n, W, xs, ts);
+    Rnn* net = new Rnn(1, 10, 1, 7);
+    println($"  untrained loss {net->evaluate(xs, ts, count, W):.6f}");
+    net->train(xs, ts, count, W, 60, 0.03, 10);
+    println($"  trained loss   {net->evaluate(xs, ts, count, W):.6f}");
+    println("  forecast of the next 8 values (predicted / true):");
+    double* fc = (double*) alloc(8 * 8);
+    forecast(net, series, n, 8, fc);
+    for (int k = 0; k < 8; k++) {
+        double truth = 0.8 * dmath.sin(0.35 * (double) (n + k));
+        println($"    t+{k + 1}: {fc[k]:.4f} / {truth:.4f}");
+    }
+}
+
+void demoMemory() {
+    println("== demo 2: memory task - output at step t must equal the INPUT of step t-1 ==");
+    println("  (a network without memory cannot do better than a loss of about 0.15 here: half the variance of the input)");
+    rng.Xoshiro256 r(99);
+    int count = 24;
+    int T = 10;
+    double* xs = (double*) alloc(count * T * 8);
+    double* ts = (double*) alloc(count * T * 8);
+    for (int s = 0; s < count; s++) {
+        for (int t = 0; t < T; t++) {
+            xs[s * T + t] = r.uniform(-1.0, 1.0);
+            ts[s * T + t] = 0.0;
+            if (t > 0) { ts[s * T + t] = xs[s * T + t - 1]; }
+        }
+    }
+    Rnn* net = new Rnn(1, 8, 1, 3);
+    println($"  untrained loss {net->evaluate(xs, ts, count, T):.6f}");
+    net->train(xs, ts, count, T, 60, 0.03, 10);
+    println($"  trained loss   {net->evaluate(xs, ts, count, T):.6f}");
+    // a fresh test sequence the network has never seen
+    double* tx = (double*) alloc(T * 8);
+    double* tt = (double*) alloc(T * 8);
+    for (int t = 0; t < T; t++) { tx[t] = r.uniform(-1.0, 1.0); tt[t] = 0.0; if (t > 0) { tt[t] = tx[t - 1]; } }
+    double testLoss = net->forward(tx, tt, T);
+    println($"  loss on a new sequence {testLoss:.6f}");
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        demoSine();
+        println("");
+        demoMemory();
+        return 0;
+    }
+    char* file = null;
+    char* outPath = null;
+    char* inPath = null;
+    int hidden = 16;
+    int epochs = 300;
+    int window = 16;
+    int ahead = 10;
+    int seed = 1;
+    int verbose = 1;
+    double lr = 0.01;
+    for (int i = 1; i < argc; i++) {
+        char* a = argv[i];
+        bool hasNext = i + 1 < argc;
+        if (streq(a, "-H") && hasNext) { i++; hidden = atoi(argv[i]); }
+        else if (streq(a, "-e") && hasNext) { i++; epochs = atoi(argv[i]); }
+        else if (streq(a, "-l") && hasNext) { i++; lr = parseDouble(argv[i]); }
+        else if (streq(a, "-w") && hasNext) { i++; window = atoi(argv[i]); }
+        else if (streq(a, "-f") && hasNext) { i++; ahead = atoi(argv[i]); }
+        else if (streq(a, "-s") && hasNext) { i++; seed = atoi(argv[i]); }
+        else if (streq(a, "-o") && hasNext) { i++; outPath = argv[i]; }
+        else if (streq(a, "-i") && hasNext) { i++; inPath = argv[i]; }
+        else if (streq(a, "-q")) { verbose = 0; }
+        else if (a[0] == '-' && a[1] != 0) { eprintln($"rnn: unknown or incomplete option {a}"); return 2; }
+        else { file = a; }
+    }
+    if (file == null) { eprintln("rnn: no data file given"); return 2; }
+    if (hidden < 1 || epochs < 0 || (epochs < 1 && inPath == null) || window < 2 || ahead < 0 || lr <= 0.0) { eprintln("rnn: option values out of range"); return 2; }
+
+    int len = 0;
+    char* text = asys.readFile(file, &len);
+    if (text == null) { eprintln($"rnn: cannot read {file}"); return 1; }
+    int cap = len / 2 + 2;
+    double* series = (double*) alloc(cap * 8);
+    int n = 0;
+    int pos = 0;
+    char tok[64];
+    while (nextToken(text, len, &pos, tok)) {
+        if (n >= cap) { break; }
+        char c = tok[0];
+        if (!((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.')) { eprintln($"rnn: not a number: {tok}"); return 1; }
+        series[n] = parseDouble(tok);
+        if (isNaN(series[n]) || isInf(series[n])) { eprintln($"rnn: not a finite number: {tok}"); return 1; }
+        n++;
+    }
+    if (n < window + 2) { eprintln($"rnn: need at least {window + 2} numbers (got {n}); use a smaller -w"); return 1; }
+
+    // scale to [-1, 1]: the network trains much better on small numbers
+    double lo = series[0];
+    double hi = series[0];
+    for (int i = 1; i < n; i++) { if (series[i] < lo) { lo = series[i]; } if (series[i] > hi) { hi = series[i]; } }
+    double mid = (hi + lo) * 0.5;
+    double half = (hi - lo) * 0.5;
+    if (half == 0.0) { half = 1.0; }
+    for (int i = 0; i < n; i++) { series[i] = (series[i] - mid) / half; }
+
+    double* xs = (double*) alloc((n - window) * window * 8);
+    double* ts = (double*) alloc((n - window) * window * 8);
+    int count = makeWindows(series, n, window, xs, ts);
+    Rnn* net = new Rnn(1, hidden, 1, seed);
+    println($"read {n} numbers, {count} windows of {window} steps, {net->nParams} parameters");
+    if (inPath != null) {
+        if (!net->load(inPath)) { eprintln($"rnn: cannot load {inPath} (missing, damaged, or not a network with {hidden} hidden units)"); return 1; }
+        println($"loaded the network from {inPath}");
+    }
+    double before = net->evaluate(xs, ts, count, window);
+    if (epochs > 0) { net->train(xs, ts, count, window, epochs, lr, verbose ? (epochs / 10 > 0 ? epochs / 10 : 1) : 0); }
+    double after = net->evaluate(xs, ts, count, window);
+    println($"loss (scaled data) {before:.6f} -> {after:.6f}");
+    if (outPath != null) {
+        if (net->save(outPath)) { println($"saved the network to {outPath}"); }
+        else { eprintln($"rnn: cannot write {outPath}"); return 1; }
+    }
+    if (ahead > 0) {
+        double* fc = (double*) alloc(ahead * 8);
+        forecast(net, series, n, ahead, fc);
+        println($"forecast of the next {ahead} values:");
+        for (int k = 0; k < ahead; k++) { println($"  t+{k + 1}: {fc[k] * half + mid:.6f}"); }
+    }
+    return 0;
+}

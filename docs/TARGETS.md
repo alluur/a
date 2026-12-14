@@ -99,6 +99,19 @@ adb shell /data/local/tmp/hello
 
 Or directly on the phone inside [Termux](https://termux.dev) (copy the file, `chmod +x`, run it).
 
+**The compiler on the phone.** `ac` is x86-64 code, so it cannot run natively on an ARM64 phone, but it runs under
+qemu-user. `make deb-termux` builds `dist/a-1-release.termux-aarch64.deb`, a Termux package that installs `ac`
+together with a launcher that starts it through `qemu-x86_64` (Termux package `qemu-user-x86-64`, installed as a
+dependency). Copy the file to the phone and:
+
+```sh
+pkg install ./a-1-release.termux-aarch64.deb
+ac -t android hello.a -o hello && ./hello      # the program is native ARM64; only the compiler is emulated
+```
+
+The package contents were checked on x86-64 under `qemu-x86_64`: all examples compile to byte-identical output
+(`android`, `linux-arm64`, `linux`). It has not been run on a real device.
+
 Notes
 
 * ELF segments are aligned to 16 KiB, so the files also load on devices with 16 KiB pages

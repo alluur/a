@@ -9,6 +9,7 @@
 #    make book       the book (HTML + EPUB)       -> dist/a-docs-<code>-<release>.zip, dist/a-book-<code>-<release>.epub
 #    make deb        Debian packages              -> dist/a-<code>-<release>.deb (amd64, the compiler)
 #                                                     dist/a-lang-common-<code>-<release>.deb (all, docs/book/examples)
+#    make deb-termux Termux package (aarch64)             -> dist/a-<code>-<release>.termux-aarch64.deb (needs qemu-user-x86-64 on the phone)
 #    make install    install to $(PREFIX) (default /usr/local)
 #
 #  Output files follow  {app_name}-{version-code}-{release-type}.{ext}
@@ -78,6 +79,10 @@ book: build/ac
 # compile and run every code sample of the book and compare the output with the recorded one
 book-samples: build/ac
 	python3 docs/book/tools/samples.py --ac build/ac
+
+deb-termux: build/ac
+	@mkdir -p dist
+	packaging/termux/mkdeb-termux.sh dist/a-$(STEM).termux-aarch64.deb $(VERSION_NAME) $(VERSION_CODE)
 
 install: build/ac
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/a $(DESTDIR)$(PREFIX)/share/man/man1 $(DESTDIR)$(PREFIX)/share/man/man7
