@@ -588,11 +588,12 @@ direction saturates: a double of 2^63 or more converted to `uint64` gives 2^63 -
 `__bits(d)` returns the 64 raw bits of a double as an `int`; `__dbl(i)` does the reverse.
 
 Arithmetic is IEEE 754 binary64, rounded to nearest even, and gives bit for bit the same results on every target. On
-x86-64 targets (Linux, Android x86-64, Windows) `+ - * /`, comparisons, negation, `int` <-> `double` conversion and
-`dmath.sqrt` are SSE2 instructions (about 25 times faster than software on a simple loop); on the other CPUs, and with
+x86-64 targets (Linux, Android x86-64, Windows) and AArch64 targets (Android ARM64, Linux ARM64) `+ - * /`, comparisons,
+negation, `int` <-> `double` conversion and `dmath.sqrt` are instructions of the processor's floating-point unit (SSE2 and
+scalar FP; about 25 times faster than software on a simple loop on x86-64); on RISC-V and LoongArch, and with
 `ac --soft-float`, they are done by the software implementation (`dfloat`/`cmath`, loaded only when a program uses doubles).
-The one visible difference is the bit pattern of a NaN produced by an operation (hardware: sign bit set; software:
-`0x7FF8000000000000`); NaN compares and tests the same either way. `sin`, `exp`, `pow` and the other `dmath` functions are
+The one visible difference is the bit pattern of a NaN produced by an operation on x86-64 (hardware: sign bit set; software
+and AArch64: `0x7FF8000000000000`); NaN compares and tests the same either way. `sin`, `exp`, `pow` and the other `dmath` functions are
 still the software versions, correctly rounded and slow (about 40 microseconds each). For speed there are
 `dmath.fsin`, `fcos`, `fatan`, `fatan2`: the fdlibm algorithms written with `+ - * /` only, about 400 times faster on x86-64
 (0.1 microsecond) and 19 times faster in software, with an error below 1 ulp (not correctly rounded: the last bit can differ

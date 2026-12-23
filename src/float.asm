@@ -2,8 +2,9 @@
 ;  float.asm - the type double (and float, which is the same type)
 ;
 ;  A double is an IEEE 754 binary64 held in a normal 64-bit slot (like the "double as int" bit patterns of the cmath module,
-;  so both can be mixed with __bits / __dbl). On x86-64 targets the arithmetic is inline SSE2 code (see "x86-64: SSE2" below);
-;  everywhere else, and with --soft-float, it is done by calls into the soft-float functions of cmath
+;  so both can be mixed with __bits / __dbl). On x86-64 targets the arithmetic is inline SSE2 code and on AArch64 targets inline
+;  scalar floating-point code (see "hardware floating point" below); everywhere else, and with --soft-float, it is done by calls
+;  into the soft-float functions of cmath
 ;  (dadd dsub dmul ddiv dcmp itod dtoi dneg), which lib/dfloat.a loads when a program mentions double or a floating literal.
 ;  Values are converted between int and double wherever a type is known (assignment, initialisation, arguments, return, casts).
 ; =============================================================================
@@ -26,7 +27,7 @@ section .text
 
 ; call_rt1: rdi = name of a runtime function with one argument. A = argument -> A = result
 call_rt1:
-    call hw_unary                      ; x86-64: neg / int->double / double->int inline (returns with CF set when it did)
+    call hw_unary                      ; x86-64, AArch64: neg / int->double / double->int inline (returns with CF set when it did)
     jc .hw
     push rdi
     CG push_a
@@ -43,13 +44,21 @@ call_rt1:
 ;  nearest even, so every result is bit for bit the one of the soft-float functions, except the bits of a NaN (the hardware's
 ;  default NaN has the sign bit set, the soft one is 0x7FF8000000000000). The conversion double -> int saturates like dtoi:
 ;  the instruction's "integer indefinite" answer is sent to the soft dtoi, which knows the right value for NaN and overflow.
+;
+; ---- AArch64: scalar floating point instead of the soft-float calls ------------------------------------------------------
+;  The same operations on d0 / d1 (the values travel in x0 and on the 16-byte stack slots, as everywhere in this backend).
+;  FADD ... FDIV and FSQRT are IEEE 754 binary64, round to nearest even. FCVTZS saturates and turns NaN into 0, which is exactly
+;  what the soft dtoi does, so no fallback is needed. The default NaN is 0x7FF8000000000000, like the soft one.
 ;  Other targets, and `--soft-float`, use the calls to cmath.
 ; hw_active: CF = 1 when the current target gets inline hardware code
 hw_active:
-    cmp dword [arch], ARCH_X64
-    jne .no
     cmp dword [opt_soft_float], 0
     jne .no
+    cmp dword [arch], ARCH_X64
+    je .yes
+    cmp dword [arch], ARCH_A64
+    jne .no
+.yes:
     stc
     ret
 .no:
@@ -71,15 +80,35 @@ hw_unary:
     clc
     ret
 .neg:
+    cmp dword [arch], ARCH_A64
+    je .a64_neg
     EM 0x48, 0x0F, 0xBA, 0xF8, 0x3F     ; btc rax, 63
     stc
     ret
+.a64_neg:
+    A64 0xD2410000                      ; eor x0, x0, #0x8000000000000000
+    stc
+    ret
+.a64_itod:
+    A64 0x9E620000                      ; scvtf d0, x0
+    A64 0x9E660000                      ; fmov x0, d0
+    stc
+    ret
+.a64_dtoi:
+    A64 0x9E670000                      ; fmov d0, x0
+    A64 0x9E780000                      ; fcvtzs x0, d0
+    stc
+    ret
 .itod:
+    cmp dword [arch], ARCH_A64
+    je .a64_itod
     EM 0xF2, 0x48, 0x0F, 0x2A, 0xC0     ; cvtsi2sd xmm0, rax
     EM 0x66, 0x48, 0x0F, 0x7E, 0xC0     ; movq rax, xmm0
     stc
     ret
 .dtoi:
+    cmp dword [arch], ARCH_A64
+    je .a64_dtoi
     push rax
     push rdx
     push rdi
@@ -111,9 +140,16 @@ hw_unary:
 hw_sqrt:
     call hw_active
     jnc .soft
+    cmp dword [arch], ARCH_A64
+    je .a64
     EM 0x66, 0x48, 0x0F, 0x6E, 0xC0     ; movq xmm0, rax
     EM 0xF2, 0x0F, 0x51, 0xC0           ; sqrtsd xmm0, xmm0
     EM 0x66, 0x48, 0x0F, 0x7E, 0xC0     ; movq rax, xmm0
+    ret
+.a64:
+    A64 0x9E670000                      ; fmov d0, x0
+    A64 0x1E61C000                      ; fsqrt d0, d0
+    A64 0x9E660000                      ; fmov x0, d0
     ret
 .soft:
     mov rdi, fn_sqrt
@@ -122,6 +158,8 @@ hw_sqrt:
 ; hw_binop: ebx = operator, the stack holds left, right (right on top): A = result (a double, or a bool for a comparison).
 ; The caller drops the two slots.
 hw_binop:
+    cmp dword [arch], ARCH_A64
+    je hw_binop_a64
     EM 0xF3, 0x0F, 0x7E, 0x44, 0x24, 0x08   ; movq xmm0, [rsp + 8]   (left)
     EM 0xF3, 0x0F, 0x7E, 0x0C, 0x24         ; movq xmm1, [rsp]       (right)
     cmp ebx, '+'
@@ -180,6 +218,62 @@ hw_binop:
     EM 0x08, 0xC8                           ; or al, cl
 .zx:
     EM 0x0F, 0xB6, 0xC0                     ; movzx eax, al
+    ret
+
+; hw_binop_a64: as hw_binop. After FCMP d0 (left), d1 (right) an unordered pair sets C and V only, so the conditions
+; EQ, MI (<), LS (<=), GT and GE are false for a NaN and NE is true.
+hw_binop_a64:
+    A64 0xFD400BE0                          ; ldr d0, [sp, #16]   (left)
+    A64 0xFD4003E1                          ; ldr d1, [sp]        (right)
+    cmp ebx, '+'
+    jne .n1
+    A64 0x1E612800                          ; fadd d0, d0, d1
+    jmp .res
+.n1:
+    cmp ebx, '-'
+    jne .n2
+    A64 0x1E613800                          ; fsub
+    jmp .res
+.n2:
+    cmp ebx, '*'
+    jne .n3
+    A64 0x1E610800                          ; fmul
+    jmp .res
+.n3:
+    cmp ebx, '/'
+    jne .cmp
+    A64 0x1E611800                          ; fdiv
+.res:
+    A64 0x9E660000                          ; fmov x0, d0
+    ret
+.cmp:
+    A64 0x1E612000                          ; fcmp d0, d1
+    cmp ebx, T_EQ
+    jne .c1
+    A64 0x9A9F17E0                          ; cset x0, eq
+    ret
+.c1:
+    cmp ebx, T_NE
+    jne .c2
+    A64 0x9A9F07E0                          ; cset x0, ne
+    ret
+.c2:
+    cmp ebx, '<'
+    jne .c3
+    A64 0x9A9F57E0                          ; cset x0, mi
+    ret
+.c3:
+    cmp ebx, '>'
+    jne .c4
+    A64 0x9A9FD7E0                          ; cset x0, gt
+    ret
+.c4:
+    cmp ebx, T_LE
+    jne .c5
+    A64 0x9A9F87E0                          ; cset x0, ls
+    ret
+.c5:
+    A64 0x9A9FB7E0                          ; cset x0, ge
     ret
 
 ; is_intlike: rdi = type -> eax = 1 for plain int, char, bool (also enums)
@@ -253,6 +347,8 @@ coerce_to:
 double_to_bool:
     call hw_active
     jnc .soft
+    cmp dword [arch], ARCH_A64
+    je .a64
     EM 0x66, 0x48, 0x0F, 0x6E, 0xC0     ; movq xmm0, rax
     EM 0x66, 0x0F, 0x57, 0xC9           ; xorpd xmm1, xmm1
     EM 0x66, 0x0F, 0x2E, 0xC1           ; ucomisd xmm0, xmm1
@@ -260,6 +356,12 @@ double_to_bool:
     EM 0x0F, 0x9A, 0xC1                 ; setp cl      (NaN is true, like dcmp's "unordered")
     EM 0x08, 0xC8                       ; or al, cl
     EM 0x0F, 0xB6, 0xC0                 ; movzx eax, al
+    mov qword [e_type], TY_BOOL
+    ret
+.a64:
+    A64 0x9E670000                      ; fmov d0, x0
+    A64 0x1E602008                      ; fcmp d0, #0.0
+    A64 0x9A9F07E0                      ; cset x0, ne   (NaN is true, like dcmp's "unordered")
     mov qword [e_type], TY_BOOL
     ret
 .soft:

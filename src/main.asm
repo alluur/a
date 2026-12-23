@@ -97,7 +97,7 @@ s_usage:
     db "  -E          print the preprocessed source and stop", 10
     db "  -v CODE     version code used in the default output name (default 1)", 10
     db "  -r TYPE     release type used in the default output name (default debug)", 10
-    db "  --soft-float  do double arithmetic in software on x86-64 too (default there: SSE2 instructions)", 10
+    db "  --soft-float  do double arithmetic in software on x86-64 and arm64 too (default there: FPU instructions)", 10
     db "  -h          show this help", 10
     db "  --version   show the compiler version", 10
     db 0
